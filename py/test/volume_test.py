@@ -983,3 +983,49 @@ async def test_volume_read_file_into_fileobj_http_404_error(monkeypatch, service
                 await vol.read_file_into_fileobj.aio("foo.bin", output)
 
             assert "404" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", VERSIONS)
+async def test_volume_read_file_rejects_short_block(monkeypatch, servicer, client, version):
+    monkeypatch.setattr(modal.volume, "retry", lambda *args, **kwargs: lambda f: f)
+
+    with servicer.intercept() as ctx:
+        url = f"{servicer.blob_host}/block/test-get-request:short-200:"
+        response = api_pb2.VolumeGetFile2Response(get_urls=[url], size=100, start=0, len=100)
+        ctx.add_response("VolumeGetFile2", response)
+
+        async with modal.Volume.ephemeral(client=client, version=version) as vol:
+            with pytest.raises(ExecutionError, match="expected 100 bytes, received 5"):
+                async for _ in vol.read_file.aio("foo.bin"):
+                    ...
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", VERSIONS)
+async def test_volume_read_file_into_fileobj_rejects_short_block(monkeypatch, servicer, client, version):
+    monkeypatch.setattr(modal.volume, "retry", lambda *args, **kwargs: lambda f: f)
+
+    with servicer.intercept() as ctx:
+        url = f"{servicer.blob_host}/block/test-get-request:short-200:"
+        response = api_pb2.VolumeGetFile2Response(get_urls=[url], size=100, start=0, len=100)
+        ctx.add_response("VolumeGetFile2", response)
+
+        async with modal.Volume.ephemeral(client=client, version=version) as vol:
+            output = io.BytesIO()
+            with pytest.raises(ExecutionError, match="expected 100 bytes, received 5"):
+                await vol.read_file_into_fileobj.aio("foo.bin", output)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", VERSIONS)
+async def test_volume_read_file_retries_short_block(servicer, client, version):
+    with servicer.intercept() as ctx:
+        url = f"{servicer.blob_host}/block/test-get-request:short-once:100"
+        response = api_pb2.VolumeGetFile2Response(get_urls=[url], size=100, start=0, len=100)
+        ctx.add_response("VolumeGetFile2", response)
+
+        async with modal.Volume.ephemeral(client=client, version=version) as vol:
+            result = b"".join([chunk async for chunk in vol.read_file.aio("foo.bin")])
+
+    assert result == b"x" * 100

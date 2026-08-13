@@ -4,7 +4,9 @@ import functools
 import multiprocessing
 import os
 import shutil
+import stat
 import sys
+import tempfile
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path, PurePosixPath
 
@@ -37,6 +39,29 @@ async def _volume_download(
     download_semaphore = asyncio.Semaphore(concurrency)
     rpc_semaphore = asyncio.Semaphore(64)  # Limit concurrent RPCs to avoid overwhelming server.
 
+    async def download_file(entry: FileEntry, output_path: Path, file_progress_cb: Callable) -> int:
+        existing_mode = stat.S_IMODE(output_path.stat().st_mode) if output_path.is_file() else None
+        with tempfile.TemporaryDirectory(dir=output_path.parent, prefix=f".{output_path.name}.") as temporary_dir:
+            temporary_path = Path(temporary_dir) / output_path.name
+            with temporary_path.open("wb") as fp:
+                if isinstance(volume, _Volume):
+                    bytes_written = await volume._read_file_into_fileobj(
+                        path=entry.path,
+                        fileobj=fp,
+                        download_semaphore=download_semaphore,
+                        rpc_semaphore=rpc_semaphore,
+                        progress_cb=file_progress_cb,
+                    )
+                else:
+                    bytes_written = 0
+                    async for chunk in volume.read_file(entry.path):
+                        bytes_written += fp.write(chunk)
+                        file_progress_cb(advance=len(chunk))
+            if existing_mode is not None:
+                temporary_path.chmod(existing_mode)
+            os.replace(temporary_path, output_path)
+            return bytes_written
+
     async def producer():
         iterator: AsyncIterator[FileEntry]
         if isinstance(volume, _Volume):
@@ -57,7 +82,10 @@ async def _volume_download(
                 if output_path.exists():
                     if overwrite:
                         if output_path.is_file():
-                            os.remove(output_path)
+                            # Preserve files until a replacement has downloaded and passed
+                            # its integrity checks. The consumer atomically replaces them.
+                            if entry.type != FileEntryType.FILE:
+                                os.remove(output_path)
                         else:
                             shutil.rmtree(output_path)
                     else:
@@ -93,20 +121,7 @@ async def _volume_download(
                         output_path.parent.mkdir(parents=True, exist_ok=True)
                         file_progress_cb = functools.partial(progress_cb, task_id=progress_task_id)
 
-                        with output_path.open("wb") as fp:
-                            if isinstance(volume, _Volume):
-                                b = await volume._read_file_into_fileobj(
-                                    path=entry.path,
-                                    fileobj=fp,
-                                    download_semaphore=download_semaphore,
-                                    rpc_semaphore=rpc_semaphore,
-                                    progress_cb=file_progress_cb,
-                                )
-                            else:
-                                b = 0
-                                async for chunk in volume.read_file(entry.path):
-                                    b += fp.write(chunk)
-                                    file_progress_cb(advance=len(chunk))
+                        b = await download_file(entry, output_path, file_progress_cb)
 
                         logger.debug(f"Wrote {b} bytes to {output_path}")
                         file_progress_cb(complete=True)

@@ -4159,6 +4159,7 @@ def blob_server_factory():
     blob_parts: dict[str, dict[int, bytes]] = defaultdict(dict)
     blocks = {}
     files_sha2data: dict[str, dict] = {}
+    short_block_attempts: defaultdict[str, int] = defaultdict(int)
 
     async def upload(request):
         blob_id = request.query["blob_id"]
@@ -4225,6 +4226,13 @@ def blob_server_factory():
             return aiohttp.web.Response(status=500, text="internal server error")
         if version == "error-503":
             return aiohttp.web.Response(status=503, text="service unavailable")
+        if version == "short-200":
+            return aiohttp.web.Response(body=b"short")
+        if version == "short-once":
+            short_block_attempts[token] += 1
+            length = int(rest[0])
+            body = b"short" if short_block_attempts[token] % 2 else b"x" * length
+            return aiohttp.web.Response(body=body)
 
         if version == "v1":
             file_sha256_hex, block_idx, start, length = rest

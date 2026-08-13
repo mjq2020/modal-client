@@ -2189,6 +2189,35 @@ def test_volume_get(servicer, set_env_client):
             assert f.read() == file_contents
 
 
+def test_volume_get_force_preserves_existing_file_after_short_download(servicer, set_env_client, tmp_path):
+    vol_name = "my-test-vol"
+    file_path = "test.txt"
+    old_contents = b"existing valid data"
+    destination = tmp_path / "download.txt"
+    upload_path = tmp_path / "upload.txt"
+    destination.write_bytes(old_contents)
+    destination.chmod(0o640)
+    upload_path.write_bytes(b"new remote data")
+
+    run_cli_command(["volume", "create", vol_name])
+    run_cli_command(["volume", "put", vol_name, str(upload_path), file_path])
+
+    with servicer.intercept() as ctx:
+        url = f"{servicer.blob_host}/block/test-get-request:short-200:"
+        ctx.add_response(
+            "VolumeGetFile2",
+            api_pb2.VolumeGetFile2Response(get_urls=[url], size=100, start=0, len=100),
+        )
+        run_cli_command(
+            ["volume", "get", vol_name, file_path, str(destination), "--force"],
+            expected_exit_code=1,
+        )
+
+    assert destination.read_bytes() == old_contents
+    assert destination.stat().st_mode & 0o777 == 0o640
+    assert list(tmp_path.glob(f".{destination.name}.*")) == []
+
+
 def test_volume_put_force(servicer, set_env_client):
     vol_name = "my-test-vol"
     run_cli_command(["volume", "create", vol_name])

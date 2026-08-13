@@ -99,6 +99,30 @@ async def _raise_on_block_response_error(response) -> None:
     raise ExecutionError(f"Request failed with status {response.status} {response.reason}: {body}")
 
 
+def _volume_download_block_lengths(response: api_pb2.VolumeGetFile2Response) -> list[int]:
+    """Return the expected byte length for each URL in a Volume download response."""
+    remaining = response.len
+    first_block_capacity = BLOCK_SIZE - (response.start % BLOCK_SIZE)
+    block_lengths: list[int] = []
+
+    while remaining:
+        block_length = min(first_block_capacity if not block_lengths else BLOCK_SIZE, remaining)
+        block_lengths.append(block_length)
+        remaining -= block_length
+
+    if len(block_lengths) != len(response.get_urls):
+        raise ExecutionError(
+            "Invalid Volume download response: "
+            f"expected {len(block_lengths)} block URLs for {response.len} bytes, got {len(response.get_urls)}"
+        )
+    return block_lengths
+
+
+def _raise_on_volume_download_size_mismatch(expected: int, actual: int) -> None:
+    if actual != expected:
+        raise ExecutionError(f"Volume download integrity check failed: expected {expected} bytes, received {actual}")
+
+
 def _validate_volume_version(
     requested_version: int,
     actual_version: int,
@@ -861,20 +885,25 @@ class _Volume(_Object, type_prefix="vo"):
         except modal.exception.NotFoundError as exc:
             raise FileNotFoundError(exc.args[0])
 
+        block_lengths = _volume_download_block_lengths(response)
+
         @retry(n_attempts=5, base_delay=0.1, attempt_timeout=None)
-        async def read_block(block_url: str) -> bytes:
+        async def read_block(block: tuple[str, int]) -> bytes:
+            block_url, expected_length = block
             async with ClientSessionRegistry.get_session().get(block_url) as get_response:
                 await _raise_on_block_response_error(get_response)
-                return await get_response.content.read()
+                data = await get_response.content.read()
+                _raise_on_volume_download_size_mismatch(expected_length, len(data))
+                return data
 
-        async def iter_urls() -> AsyncGenerator[str]:
-            for url in response.get_urls:
-                yield url
+        async def iter_blocks() -> AsyncGenerator[tuple[str, int]]:
+            for url, expected_length in zip(response.get_urls, block_lengths):
+                yield url, expected_length
 
         # TODO(dflemstr): Reasonable default? Make configurable?
         prefetch_num_blocks = multiprocessing.cpu_count()
 
-        async with aclosing(async_map_ordered(iter_urls(), read_block, concurrency=prefetch_num_blocks)) as stream:
+        async with aclosing(async_map_ordered(iter_blocks(), read_block, concurrency=prefetch_num_blocks)) as stream:
             async for value in stream:
                 yield value
 
@@ -926,17 +955,24 @@ class _Volume(_Object, type_prefix="vo"):
         if download_semaphore is None:
             download_semaphore = asyncio.Semaphore(concurrency)
 
+        block_lengths = _volume_download_block_lengths(response)
         write_lock = asyncio.Lock()
         start_pos = fileobj.tell()
+        block_offsets = []
+        next_block_offset = start_pos
+        for block_length in block_lengths:
+            block_offsets.append(next_block_offset)
+            next_block_offset += block_length
 
         @retry(n_attempts=5, base_delay=0.1, attempt_timeout=None)
-        async def download_block(idx, url) -> int:
-            block_start_pos = start_pos + idx * BLOCK_SIZE
+        async def download_block(block_start_pos: int, expected_length: int, url: str) -> int:
             num_bytes_written = 0
 
             async with download_semaphore, ClientSessionRegistry.get_session().get(url) as get_response:
                 await _raise_on_block_response_error(get_response)
                 async for chunk in get_response.content.iter_any():
+                    if num_bytes_written + len(chunk) > expected_length:
+                        _raise_on_volume_download_size_mismatch(expected_length, num_bytes_written + len(chunk))
                     num_chunk_bytes_written = 0
 
                     while num_chunk_bytes_written < len(chunk):
@@ -947,15 +983,19 @@ class _Volume(_Object, type_prefix="vo"):
                             n = fileobj.write(chunk)
 
                         num_chunk_bytes_written += n
-                        progress_cb(advance=n)
-
                     num_bytes_written += len(chunk)
 
+            _raise_on_volume_download_size_mismatch(expected_length, num_bytes_written)
+            progress_cb(advance=num_bytes_written)
             return num_bytes_written
 
-        coros = [download_block(idx, url) for idx, url in enumerate(response.get_urls)]
+        coros = [
+            download_block(block_offset, block_length, url)
+            for block_offset, block_length, url in zip(block_offsets, block_lengths, response.get_urls)
+        ]
 
-        total_size = sum(await asyncio.gather(*coros))
+        total_size = sum(await TaskContext.gather(*coros))
+        _raise_on_volume_download_size_mismatch(response.len, total_size)
         fileobj.seek(start_pos + total_size)
 
         return total_size
